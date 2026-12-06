@@ -1,0 +1,85 @@
+name: oci-a1-retry
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # a new run every 6 hours; each run loops for ~5h45m
+  workflow_dispatch:
+
+concurrency:
+  group: oci-a1-retry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write   # lets the job disable itself after success
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install OCI SDK
+        run: pip install --quiet oci
+
+      - name: Write OCI config from secrets
+        env:
+          OCI_USER: ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY: ${{ secrets.OCI_TENANCY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          umask 077
+          mkdir -p ~/.oci
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/key.pem
+          printf '%s\n' "$SSH_PUBLIC_KEY" > ~/.oci/ssh.pub
+          {
+            echo "[DEFAULT]"
+            echo "user=$OCI_USER"
+            echo "fingerprint=$OCI_FINGERPRINT"
+            echo "tenancy=$OCI_TENANCY"
+            echo "region=$OCI_REGION"
+            echo "key_file=$HOME/.oci/key.pem"
+          } > ~/.oci/config
+
+      - name: Try to create the free ARM instance
+        id: run
+        env:
+          SSH_PUBLIC_KEY_PATH: ~/.oci/ssh.pub
+          REGION: ap-hyderabad-1
+          BASE_DELAY: "120"
+          MAX_DELAY: "120"
+          JITTER: "10"
+          ATTEMPTS_PER_SIZE: "80"
+          MAX_ATTEMPTS: "165"
+        run: |
+          set +e
+          export SSH_PUBLIC_KEY_PATH="$HOME/.oci/ssh.pub"
+          # mask IPv4 addresses so the public log never shows the server's IP
+          python oci_a1_retry.py 2>&1 | sed -E 's/[0-9]{1,3}(\.[0-9]{1,3}){3}/x.x.x.x/g'
+          code=${PIPESTATUS[0]}
+          echo "exit=$code" >> "$GITHUB_OUTPUT"
+          if [ -f success.txt ]; then echo "success=true" >> "$GITHUB_OUTPUT"; fi
+          exit 0
+
+      - name: Stop retrying and alert you after success
+        if: steps.run.outputs.success == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow disable oci-a1-retry --repo "$GITHUB_REPOSITORY"
+          echo "::error::SUCCESS - the free ARM server n8n-arm was created. Open the Oracle console for its IP. Retrying is now disabled."
+          exit 1
+
+      - name: Fail on real errors (not just 'no capacity')
+        if: steps.run.outputs.success != 'true' && steps.run.outputs.exit == '2'
+        run: |
+          echo "::error::The script stopped on a non-capacity error (exit 2). Read the log above."
+          exit 1
