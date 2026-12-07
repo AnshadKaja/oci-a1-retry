@@ -417,7 +417,11 @@ def run(args: argparse.Namespace) -> int:
             raise FailFast(f"Client-side configuration error: {e}")
 
         if ambiguous:
-            found = find_existing(compute, compartment, cfg["display_name"])
+            try:
+                found = find_existing(compute, compartment, cfg["display_name"])
+            except Exception as e:  # network blip: keep looping, check again next time
+                log.warning("Duplicate check failed (%s); will retry.", type(e).__name__)
+                found = None
             if found:
                 log.info("Found %s in state %s - treating as success.", short(found.id), found.lifecycle_state)
                 finish_when_running(compute, vcn, compartment, found.id, cfg)
